@@ -1,0 +1,18 @@
+package secureplatform.feed;
+
+import java.time.Duration; import java.time.Instant; import java.util.ArrayList; import java.util.Collections; import java.util.Comparator; import java.util.HashSet; import java.util.List; import java.util.Map; import java.util.Set; import java.util.concurrent.ConcurrentHashMap;
+import secureplatform.model.Post;
+
+/** Implements pull, push, and hybrid fan-out against the Assignment 8-style post store and A7-style cache. */
+public final class FeedService {
+    private final Map<String, Post> posts; private final SocialGraph graph; private final FeedConfig config; private final ConcurrentHashMap<String, Set<String>> precomputed = new ConcurrentHashMap<>(); private final ConcurrentHashMap<String, Integer> likes = new ConcurrentHashMap<>();
+    public FeedService(Map<String, Post> posts, SocialGraph graph, FeedConfig config) { this.posts=posts;this.graph=graph;this.config=config; }
+    public void onPostCreated(Post post) { posts.put(post.id(), post); if (config.mode() == FeedMode.PULL) return; if (config.mode() == FeedMode.HYBRID && graph.followerCount(post.authorId()) > config.celebrityThreshold()) return; for (String follower : graph.followers(post.authorId())) precomputed.computeIfAbsent(follower,k->ConcurrentHashMap.newKeySet()).add(post.id()); }
+    public void like(String postId) { if (!posts.containsKey(postId)) throw new IllegalArgumentException("post not found"); likes.merge(postId, 1, Integer::sum); }
+    public List<Post> getFeed(String userId) { Set<String> celebrityAuthors = new HashSet<>(); for (String author : graph.following(userId)) if (config.mode() == FeedMode.PULL || (config.mode() == FeedMode.HYBRID && graph.followerCount(author) > config.celebrityThreshold())) celebrityAuthors.add(author); Set<String> ids = new HashSet<>(); if (config.mode() != FeedMode.PULL) { Set<String> cached = precomputed.get(userId); if (cached != null) ids.addAll(cached); } if (config.mode() == FeedMode.PULL || !celebrityAuthors.isEmpty()) for (String author : graph.following(userId)) if (config.mode() == FeedMode.PULL || celebrityAuthors.contains(author)) for (Post p : posts.values()) if (p.authorId().equals(author)) ids.add(p.id()); List<Post> result = new ArrayList<>(); for (String id : ids) { Post p=posts.get(id); if (p != null) result.add(p); } Collections.sort(result, rankedComparator()); if (result.size() > config.pageSize()) return new ArrayList<>(result.subList(0, config.pageSize())); return result; }
+    public String renderJson(String userId) { StringBuilder b=new StringBuilder("["); boolean first=true; for (Post p:getFeed(userId)) { if(!first)b.append(','); first=false; b.append("{\"id\":\"").append(p.id()).append("\",\"authorId\":\"").append(p.authorId()).append("\",\"content\":\"").append(escape(p.content())).append("\",\"likeCount\":").append(likes.getOrDefault(p.id(),0)).append(",\"createdAt\":\"").append(p.createdAt()).append("\"}"); } return b.append(']').toString(); }
+    public int cachedPostCount(String userId) { Set<String> ids=precomputed.get(userId); return ids==null?0:ids.size(); }
+    private Comparator<Post> rankedComparator() { return (a,b)-> { int score=Double.compare(score(b),score(a)); return score != 0 ? score : b.createdAt().compareTo(a.createdAt()); }; }
+    private double score(Post p) { long age=Math.max(0,Duration.between(p.createdAt(),Instant.now()).toSeconds()); double recency=1d/(1d+age/60d); return config.recencyWeight()*recency + config.likeWeight()*likes.getOrDefault(p.id(),0); }
+    private static String escape(String s) { return s.replace("\\","\\\\").replace("\"","\\\"").replace("\n","\\n"); }
+}
